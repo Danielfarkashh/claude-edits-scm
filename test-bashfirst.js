@@ -39,6 +39,17 @@ async function main() {
   setEq(lib.extractBashWriteTargets("sed -i 's/a/b/' file.js"), ['file.js'], 'sed -i single target');
   setEq(lib.extractBashWriteTargets("sed -i.bak 's/a/b/' file.js"), ['file.js'], 'sed -i.bak suffix form');
   setEq(lib.extractBashWriteTargets("sed -n -i.bak -e 's/a/b/' file.js"), ['file.js'], 'sed with flags before AND after -i');
+  setEq(lib.extractBashWriteTargets(String.raw`sed -i 's/(local IIS: DEBUG \/debugattach.aspx)/+ some other text/' notes.md`), ['notes.md'], 'sed expression with spaces and an escaped slash (issue #5)');
+  setEq(lib.extractBashWriteTargets('sed -i "s/a b/c \\" d/" x.js "my file.js"'), ['x.js', 'my file.js'], 'double-quoted sed expression, quoted file with a space');
+  setEq(lib.extractBashWriteTargets("sed -i -e 's/a b/c/' -e 's/d e/f/' x.js y.js"), ['x.js', 'y.js'], 'repeated -e expressions are not files');
+  setEq(lib.extractBashWriteTargets("sed -i '' 's/a b/c/' x.js"), ['x.js'], 'BSD sed -i with an empty suffix');
+  setEq(lib.extractBashWriteTargets("sed -i 's/a/b/' x.js && echo done; ls dir"), ['x.js'], 'sed targets stop at the next command');
+  setEq(lib.extractBashWriteTargets("sed -i 's/a/b/' x.js 2>/dev/null"), ['x.js'], 'stderr redirect is not a sed target');
+  setEq(lib.extractBashWriteTargets("sed -i 's/a/b/' \\\n  x.js\nls dir"), ['x.js'], 'line continuation, then a new command');
+  setEq(lib.extractBashWriteTargets("sed -i '/a b/d\ns/c d/e/' x.js"), ['x.js'], 'multi-line sed expression');
+  setEq(lib.extractBashWriteTargets(`bash -c "sed -i 's/a b/c/' x.js" && echo "ok"`), ['x.js'], 'sed inside an outer quoted command');
+  setEq(lib.extractBashWriteTargets("sed -i 's/a/b/' C:\\w\\x.js"), ['C:\\w\\x.js'], 'unquoted Windows path keeps its backslashes');
+  setEq(lib.extractBashWriteTargets("sed -n 's/a b/c/p' x.js"), [], 'sed without -i writes nothing');
   setEq(lib.extractBashWriteTargets('tee out.log <<< hi'), ['out.log'], 'tee target');
   setEq(lib.extractBashWriteTargets('tee -a out.log <<< hi'), ['out.log'], 'tee -a target');
   setEq(lib.extractBashWriteTargets('cmd 2>&1 | tee /dev/null'), [], 'fd-dup (2>&1) and /dev/null both excluded');
@@ -138,7 +149,7 @@ async function main() {
   const projDir = path.join(lib.PROJECTS_DIR, lib.sanitizeProjectDir(W));
   const jsonlPath = path.join(projDir, `${sessionId}.jsonl`);
   const cleanup = () => {
-    for (const p of [W, overlaysDir, projDir, path.join(lib.FILE_HISTORY_DIR, sessionId)]) {
+    for (const p of [W, overlaysDir, projDir, path.join(lib.FILE_HISTORY_DIR, sessionId), path.join(lib.FILE_HISTORY_DIR, 'bashe2e2-1111-2222-3333-444444444444')]) {
       try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
     }
   };
@@ -242,6 +253,56 @@ async function main() {
     assert(pyCh && pyCh.viaBash, 'file written during a Bash call is discovered by timing, with no path in the command');
     assert(!byPath.has(path.join(W, 'user-edit.txt')), 'dirty file modified outside every Bash call is left to the user');
     assert(!byPath.has(path.join(W, 'during-build.txt')), 'a call longer than the window cap cannot claim files');
+
+    // issue #5: VS Code on Windows throws synchronously from execFile for a
+    // blocked UNC cwd. Simulated for one directory a Bash call names.
+    {
+      const blocked = path.join(path.dirname(W), 'blocked-unc-host');
+      fs.appendFileSync(jsonlPath, [
+        { type: 'assistant', timestamp: at(500e3), message: { role: 'assistant', content: [
+          { type: 'tool_use', id: 'b6', name: 'Bash', input: { command: `echo hi > ${blocked.split(path.sep).join('/')}/x.txt` } },
+        ] } },
+        { type: 'user', timestamp: at(501e3), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'b6', is_error: false }] } },
+      ].map((l) => JSON.stringify(l)).join('\n') + '\n');
+      const cp = require('child_process');
+      const realExecFile = cp.execFile;
+      const realError = console.error;
+      const errors = [];
+      let threw = 0;
+      const libPath = require.resolve('./lib');
+      const compute = async (l) => new Set((await l.computeChanges([W], { lookbackMs: 48 * 3600e3, maxSessions: 6, overlaysDir }))
+        .flatMap((g) => g.changes).map((c) => c.absPath));
+      cp.execFile = (cmd, args, o, cb) => {
+        if (o.cwd === blocked) { threw++; throw new Error("UNC host 'blocked' access is not allowed"); }
+        return realExecFile(cmd, args, o, cb);
+      };
+      try {
+        delete require.cache[libPath];
+        const paths = await compute(require('./lib'));
+        assert(threw > 0, 'the blocked directory was actually probed');
+        setEq(paths, byPath.keys(), 'a blocked git cwd leaves every other change listed');
+
+        // Any other failure while reading one session: it is logged, and the
+        // remaining sessions are still listed.
+        const badId = 'bashe2e2-1111-2222-3333-444444444444';
+        const badHistory = path.join(lib.FILE_HISTORY_DIR, badId);
+        fs.mkdirSync(badHistory, { recursive: true });
+        fs.writeFileSync(path.join(badHistory, `${mixedHash}@v1`), 'alpha\nbeta\ngamma\n');
+        const badOp = { type: 'assistant', message: { role: 'assistant', content: [
+          { type: 'tool_use', id: 'x1', name: 'Edit', input: { file_path: 42, old_string: 'a', new_string: 'b' } },
+        ] } };
+        fs.writeFileSync(path.join(projDir, `${badId}.jsonl`), [...lines, badOp].map((l) => JSON.stringify(l)).join('\n') + '\n');
+        console.error = (...a) => errors.push(a.join(' '));
+        const after = await compute(require('./lib'));
+        console.error = realError;
+        assert(errors.some((e) => e.includes(badId)), 'the failing session is logged');
+        setEq(after, byPath.keys(), 'one failing session does not empty the view');
+      } finally {
+        cp.execFile = realExecFile;
+        console.error = realError;
+        delete require.cache[libPath];
+      }
+    }
 
     console.log(`OK: computeChanges bash discovery + attribution-safety (${checks} checks so far)`);
   } finally {
