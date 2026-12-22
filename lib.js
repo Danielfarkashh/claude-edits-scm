@@ -281,6 +281,68 @@ function attributeHunks(effBaseText, curText, hunks, claudeFinalText, snapshotTe
 // fallback every other unreplayable case already uses.
 // ---------------------------------------------------------------------------
 
+// Words of the simple command starting at `start`, quotes resolved, up to the
+// first unquoted separator or redirect. Backslashes in front of ordinary
+// characters are kept, so unquoted Windows paths survive.
+function shellWords(command, start) {
+  const words = [];
+  let cur = null;
+  let quoted = false;
+  const flush = () => {
+    if (cur !== null) words.push(cur);
+    cur = null;
+    quoted = false;
+  };
+  for (let i = start; i < command.length; i++) {
+    const c = command[i];
+    const next = command[i + 1];
+    if (c === '\\') {
+      if (next === '\n' || (next === '\r' && command[i + 2] === '\n')) {
+        flush();
+        i += next === '\r' ? 2 : 1;
+      } else if (next !== undefined && /[\s'"\\;&|<>()]/.test(next)) {
+        cur = (cur ?? '') + next;
+        i++;
+      } else cur = (cur ?? '') + c;
+    } else if (c === "'" || c === '"') {
+      // Closes a quote opened before `start`, as in bash -c "sed -i ... file"
+      if (cur !== null && !quoted && (next === undefined || /[\s;&|)]/.test(next))) break;
+      let end = i + 1;
+      while (end < command.length && command[end] !== c) end += c === '"' && command[end] === '\\' ? 2 : 1;
+      if (end >= command.length) break;
+      cur = (cur ?? '') + command.slice(i + 1, end);
+      quoted = true;
+      i = end;
+    } else if (/[\n;&|()<>]/.test(c)) {
+      if (/[<>]/.test(c) && /^\d+$/.test(cur ?? '')) cur = null; // fd number of N>file
+      break;
+    } else if (/\s/.test(c)) flush();
+    else cur = (cur ?? '') + c;
+  }
+  flush();
+  return words;
+}
+
+// Files named by a `sed` argument list, or [] when it isn't an in-place edit.
+function sedInPlaceFiles(words) {
+  const files = [];
+  let inPlace = false;
+  let hasScript = false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^(?:-i|--in-place)/.test(w)) {
+      inPlace = true;
+      if (w === '-i' && words[i + 1] === '') i++; // BSD/macOS: -i ''
+    } else if (/^(?:-[nErsuz]*[ef]|--expression|--file)$/.test(w)) {
+      hasScript = true;
+      i++;
+    } else if (/^(?:-[nErsuz]*[ef]|--expression=|--file=)/.test(w)) hasScript = true;
+    else if (!w.startsWith('-')) files.push(w);
+  }
+  if (!inPlace) return [];
+  return hasScript ? files : files.slice(1);
+}
+
 function bashWriteTargetsAt(command) {
   if (typeof command !== 'string' || !command) return [];
   const out = [];
@@ -296,15 +358,8 @@ function bashWriteTargetsAt(command) {
   for (const m of command.matchAll(/\btee\b\s+((?:-{1,2}\S+\s+)*)(\S+)/g)) {
     out.push({ t: unquote(m[2]), at: m.index });
   }
-  // sed -i[.suffix] 'expr' file [file...] — skip flags, skip the first
-  // non-flag token (the expression), the rest are targets.
-  for (const m of command.matchAll(/\bsed\b\s+(?:-\S+\s+)*-i(?:\.\S+)?\s+(.+)/g)) {
-    let skippedExpr = false;
-    for (const tok of m[1].trim().split(/\s+/).filter(Boolean)) {
-      if (tok.startsWith('-')) continue;
-      if (!skippedExpr) { skippedExpr = true; continue; }
-      out.push({ t: unquote(tok), at: m.index });
-    }
+  for (const m of command.matchAll(/\bsed(?=\s)/g)) {
+    for (const t of sedInPlaceFiles(shellWords(command, m.index + 3))) out.push({ t, at: m.index });
   }
   return out.filter(({ t }) => t && !t.startsWith('/dev/'));
 }
@@ -385,9 +440,13 @@ function inWindows(windows, t) {
 
 function gitRun(args, cwd, encoding) {
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, maxBuffer: 20 * 1024 * 1024, encoding: encoding || 'utf8' }, (err, stdout) => {
-      resolve(err ? null : stdout);
-    });
+    // VS Code on Windows makes execFile throw synchronously for a UNC cwd whose
+    // host isn't allowed, instead of reporting it through the callback.
+    try {
+      execFile('git', args, { cwd, maxBuffer: 20 * 1024 * 1024, encoding: encoding || 'utf8' }, (err, stdout) => {
+        resolve(err ? null : stdout);
+      });
+    } catch { resolve(null); }
   });
 }
 
@@ -729,9 +788,10 @@ async function computeChanges(workspaceRoots, opts) {
     return mtimeCache.get(abs);
   };
   const inScope = (top) => underAny(top, workspaceRoots) || workspaceRoots.some((r) => underAny(r, [top]));
-  for (const s of sessions) {
-    if (groups.length >= opts.maxSessions) break;
+  const collectChanges = async (s, group) => {
+    const { changes } = group;
     const parsed = await parseSession(s);
+    group.title = parsed.title;
     const scan = parsed.bashOps.length ? scanBashOps(parsed) : { targets: new Set(), dirs: new Set() };
     // Keyed by canonPath: the same file can arrive as C:\... from Claude Code and
     // c:\... from VS Code's workspace root, and must still be one row.
@@ -753,9 +813,8 @@ async function computeChanges(workspaceRoots, opts) {
         }
       }
     }
-    if (!parsed.files.size && !bashCandidates.size) continue;
+    if (!parsed.files.size && !bashCandidates.size) return;
     const byHash = await backupsByHash(s.sessionId);
-    const changes = [];
     for (const [abs, info] of parsed.files) {
       if (seen.has(canonPath(abs))) continue;
       // Scope: workspace files plus extra includes (e.g. Claude's memory under
@@ -796,7 +855,6 @@ async function computeChanges(workspaceRoots, opts) {
       if (curBuf === null) status = created ? null : 'deleted';
       else if (!stripBomBuf(baseBuf).equals(stripBomBuf(curBuf))) status = created ? 'created' : 'modified';
       if (!status) continue; // net no-op: fall through so an older session's diff can surface
-      seen.add(canonPath(abs));
       // Ordered successful file-tool calls Claude made to THIS file in THIS
       // session; null when unknown (ops budget blown / old transcript format).
       const ops = parsed.toolOps
@@ -814,6 +872,7 @@ async function computeChanges(workspaceRoots, opts) {
       // back to "show everything" (extension.js skips replay when this is
       // set) rather than let it confidently mislabel those hunks as the user's.
       const bashTouched = bashCandidates.has(canonPath(abs));
+      seen.add(canonPath(abs));
       changes.push({ absPath: abs, status, baselinePath, snapshotPath, backupFiles, sessionId: s.sessionId, ops, bashTouched });
     }
     // Files Claude touched ONLY through Bash never got a file-history entry
@@ -858,9 +917,17 @@ async function computeChanges(workspaceRoots, opts) {
         changes.push({ absPath: abs, status, baselinePath, snapshotPath, backupFiles: null, sessionId: s.sessionId, ops: null, bashTouched: true, viaBash: true });
       }
     }
-    if (changes.length) {
-      groups.push({ sessionId: s.sessionId, mtimeMs: s.mtimeMs, title: parsed.title, changes });
+  };
+  for (const s of sessions) {
+    if (groups.length >= opts.maxSessions) break;
+    const group = { sessionId: s.sessionId, mtimeMs: s.mtimeMs, title: null, changes: [] };
+    try {
+      await collectChanges(s, group);
+    } catch (e) {
+      // One bad session must not empty the whole view; keep what it yielded.
+      console.error(`claude-edits-scm: session ${s.sessionId} failed:`, e);
     }
+    if (group.changes.length) groups.push(group);
   }
   if (opts.markCommitted) await markCommitted(groups, cachedGitTop, cachedGitDirty);
   return groups;
